@@ -1,32 +1,33 @@
 """HTTP routes for searching drugs, viewing their NADAC price history, and comparing a pharmacy's quoted price against the NADAC benchmark."""
 
+import statistics
+from collections import defaultdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.dates import today_eastern
 from app.db import get_db
-from app.models import Drug, Price
-from app.pricing import get_compare_numbers, get_latest_price, latest_prices_subquery
-from app.schemas import CompareRequest, CompareResult, DrugResult, PriceResult
+from app.models import Drug, DrugGroup, Price
+from app.pricing import get_compare_numbers, get_latest_price
+from app.schemas import CompareRequest, CompareResult, GroupResult, PriceResult
 
 router = APIRouter(tags=["drugs"])
 
 
-@router.get("/drugs", response_model=list[DrugResult])
+@router.get("/drugs", response_model=list[GroupResult])
 def search_drugs(
     q: Annotated[str, Query(min_length=2)],
     db: Annotated[Session, Depends(get_db)],
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ):
-    """Search drugs by description and return each match with its latest price.
+    """Search drug groups by description, with each group's typical price.
 
     Matching is a case-insensitive substring search on ``ndc_description``.
-    Results are sorted alphabetically by description and paginated.
-
+    Only NDCs on the newest weekly lists are counted. Results are sorted by description and unit, and paginated.
     Args:
         q: Search text (at least 2 characters).
         db: Database session, injected by FastAPI.
@@ -35,30 +36,73 @@ def search_drugs(
 
 
     Returns:
-        A list of rows matching ``DrugResult``: The drug's identifying fields plus its most recent ``nadac_per_unit`` and that price's ``effective_date``
+        A list of ``GroupResult``: each group's description, unit, number of
+        current products, the median of their NADAC prices in effect today
+        (``typical_nadac_per_unit``), and the newest effective date among them.
 
     Note:
-        Drugs that have no price rows at all are left out, because the latest-price subquery is joined with an inner join
+        A group whose current NDCs have no price in effect yet gets ``None``
+        for the price and the date.
     """
-
-    latest_prices = latest_prices_subquery()
+    newest = db.scalar(select(func.max(Drug.last_seen_date)))
     page_rows = db.execute(
         select(
-            Drug.id,
-            Drug.ndc,
-            Drug.ndc_description,
-            Drug.pricing_unit,
-            Drug.last_seen_date,
-            latest_prices.c.nadac_per_unit,
-            latest_prices.c.effective_date,
+            DrugGroup.id,
+            DrugGroup.ndc_description,
+            DrugGroup.pricing_unit,
+            func.count(Drug.id).label("product_count"),
         )
-        .join(latest_prices, (Drug.id == latest_prices.c.drug_id))
-        .where(Drug.ndc_description.ilike(f"%{q}%"))
-        .order_by(Drug.ndc_description, Drug.id)
+        .join(Drug, (Drug.group_id == DrugGroup.id))
+        .where(DrugGroup.ndc_description.ilike(f"%{q}%"), Drug.last_seen_date == newest)
+        .group_by(DrugGroup.id)
+        .order_by(DrugGroup.ndc_description, DrugGroup.pricing_unit, DrugGroup.id)
         .limit(page_size)
         .offset((page - 1) * page_size)
     ).all()
-    return page_rows
+
+    group_ids = [row.id for row in page_rows]
+    if not group_ids:
+        return []
+
+    p = aliased(Price)
+    latest_effective = (
+        select(func.max(p.effective_date))
+        .where(p.drug_id == Drug.id, p.effective_date <= today_eastern())
+        .correlate(Drug)
+        .scalar_subquery()
+    )
+
+    price_rows = db.execute(
+        select(Drug.group_id, Price.nadac_per_unit, Price.effective_date)
+        .join(Price, Price.drug_id == Drug.id)
+        .where(
+            Drug.group_id.in_(group_ids),
+            Drug.last_seen_date == newest,
+            Price.effective_date == latest_effective,
+        )
+    ).all()
+
+    prices_by_group = defaultdict(list)
+    dates_by_group = defaultdict(list)
+    for row in price_rows:
+        prices_by_group[row.group_id].append(row.nadac_per_unit)
+        dates_by_group[row.group_id].append(row.effective_date)
+
+    results = []
+    for row in page_rows:
+        prices = prices_by_group[row.id]
+        dates = dates_by_group[row.id]
+        results.append(
+            GroupResult(
+                group_id=row.id,
+                ndc_description=row.ndc_description,
+                pricing_unit=row.pricing_unit,
+                product_count=row.product_count,
+                typical_nadac_per_unit=statistics.median(prices) if prices else None,
+                latest_effective_date=max(dates) if dates else None,
+            )
+        )
+    return results
 
 
 @router.get("/drugs/{drug_id}/prices", response_model=list[PriceResult])
