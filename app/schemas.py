@@ -19,15 +19,19 @@ def not_in_future(value: date) -> date:
 QuoteDate = Annotated[date, AfterValidator(not_in_future)]
 
 
-class DrugResult(BaseModel):
-    id: int
-    ndc: str
+class GroupResult(BaseModel):
+    group_id: int
     ndc_description: str
     pricing_unit: str
-    last_seen_date: date
-    nadac_per_unit: Decimal
-    effective_date: date
+    product_count: int  # current NDCs in the group
+    typical_nadac_per_unit: Decimal | None  # median of their prices in effect today
+    latest_effective_date: date | None  # newest effective date among those prices
     model_config = ConfigDict(from_attributes=True)
+
+
+class GroupPricePoint(BaseModel):
+    effective_date: date
+    typical_nadac_per_unit: Decimal
 
 
 class PriceResult(BaseModel):

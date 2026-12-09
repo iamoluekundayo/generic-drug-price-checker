@@ -12,7 +12,13 @@ from app.dates import today_eastern
 from app.db import get_db
 from app.models import Drug, DrugGroup, Price
 from app.pricing import get_compare_numbers, get_latest_price
-from app.schemas import CompareRequest, CompareResult, GroupResult, PriceResult
+from app.schemas import (
+    CompareRequest,
+    CompareResult,
+    GroupPricePoint,
+    GroupResult,
+    PriceResult,
+)
 
 router = APIRouter(tags=["drugs"])
 
@@ -105,28 +111,79 @@ def search_drugs(
     return results
 
 
-@router.get("/drugs/{drug_id}/prices", response_model=list[PriceResult])
-def get_price_history(drug_id: int, db: Annotated[Session, Depends(get_db)]):
-    """
+@router.get("/groups/{group_id}/prices", response_model=list[GroupPricePoint])
+def get_price_history(group_id: int, db: Annotated[Session, Depends(get_db)]):
+    """Return a drug group's typical NADAC price over time, for the chart.
+
+    The typical price on a date is the median of the prices in effect that day
+    for the group's current NDCs (those on the newest weekly list). Each NDC's
+    price stays in effect until its next price row, so the median can only
+    change on dates when some NDC's price changes; those dates are the points.
+
     Args:
-        drug_id: Primary key of the drug.
+        group_id: Primary key of the drug group.
         db: Database session, injected by FastAPI.
 
     Returns:
-        A list of ``(effective_date, nadac_per_unit)`` rows ordered from most recent to oldest. The list is empty if the drug exists but has not prices.
+        A list of ``GroupPricePoint`` (date and typical price), oldest first,
+        with a final point for today so the chart's line reaches the present.
+        The list is empty if none of the group's current NDC's has a price in
+        effect yet.
 
     Raises:
-        HTTPException: 404 if no drug with ``drug_id`` exists.
+        HTTPException: 404 if no drug with ``group_id`` exists.
     """
-    # Check that the drug exists first, so an unknown id returns 404
-    # instead of an empty list that looks like "no prices yet."
-    if db.get(Drug, drug_id) is None:
-        raise HTTPException(status_code=404, detail="Drug not found")
-    return db.execute(
-        select(Price.effective_date, Price.nadac_per_unit)
-        .where(Price.drug_id == drug_id)
-        .order_by(Price.effective_date.desc())
+    # Check the group first, so an unknown id returns 404 instead of an empty
+    # list that looks like "no prices yet."
+    if db.get(DrugGroup, group_id) is None:
+        raise HTTPException(status_code=404, detail="Drug group not found")
+
+    today = today_eastern()
+    newest = db.scalar(select(func.max(Drug.last_seen_date)))
+
+    # Every price row of the group's current NDCs, up to today. Prices dated
+    # after today are ignored until their date arrives.
+    rows = db.execute(
+        select(Price.drug_id, Price.effective_date, Price.nadac_per_unit)
+        .join(Drug)
+        .where(
+            Drug.group_id == group_id,
+            Drug.last_seen_date == newest,
+            Price.effective_date <= today,
+        )
+        .order_by(Price.effective_date)
     ).all()
+
+    # Several NDCs can change price on the same date, so handle each date's
+    # rows together.
+    rows_by_date = defaultdict(list)
+    for row in rows:
+        rows_by_date[row.effective_date].append(row)
+
+    # Sweep forward through the dates. price_now holds each NDC's price in
+    # effect so far; NDCs that don't change on  a date keep their earlier price.
+    price_now = {}
+    points = []
+
+    for day in sorted(rows_by_date):
+        for row in rows_by_date[day]:
+            price_now[row.drug_id] = row.nadac_per_unit
+        points.append(
+            GroupPricePoint(
+                effective_date=day,
+                typical_nadac_per_unit=statistics.median(price_now.values()),
+            )
+        )
+
+    # Nothing has changed since the last point, so repeat its price for today.
+    if points and points[-1].effective_date != today:
+        points.append(
+            GroupPricePoint(
+                effective_date=today,
+                typical_nadac_per_unit=points[-1].typical_nadac_per_unit,
+            )
+        )
+    return points
 
 
 @router.post("/compare", response_model=CompareResult)
