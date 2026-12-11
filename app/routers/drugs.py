@@ -17,7 +17,6 @@ from app.schemas import (
     CompareResult,
     GroupPricePoint,
     GroupResult,
-    PriceResult,
 )
 
 router = APIRouter(tags=["drugs"])
